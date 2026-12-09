@@ -99,6 +99,8 @@ typedef NS_ENUM(NSInteger, BrowserMediaKind) {
 - (void)goBack;
 - (void)goForward;
 - (void)pauseAllMediaPlayback;
+/// Reloads the frame (or page) whose address is `frameURLString`, leaving the rest alone.
+- (void)reloadFrameWithURLString:(NSString *)frameURLString;
 - (void)evaluateJavaScript:(NSString *)script completion:(void (^ _Nullable)(id _Nullable result))completion;
 
 /// Runs a page agent command ("hover", "click", "context", "setText", "setSelect", "scroll")

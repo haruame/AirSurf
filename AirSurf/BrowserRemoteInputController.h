@@ -20,6 +20,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)inputControllerOpenMenu;
 - (void)inputControllerScrollModeDidChange:(BOOL)scrollModeEnabled;
 - (void)inputControllerDidFinishScrolling;
+/// The nearest small button or link within `radius` of `point`, in root view coordinates, or
+/// CGRectNull. The cursor glides onto it once it comes to rest (a slight magnet).
+- (void)inputControllerFindMagnetTargetNearPoint:(CGPoint)point
+                                          radius:(CGFloat)radius
+                                      completion:(void (^)(CGRect target))completion;
 @end
 
 /// Turns Siri Remote input into browsing.
@@ -47,6 +52,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)refreshPointerState;
 - (void)setCursorIsOverInteractiveContent:(BOOL)interactive;
 - (void)moveCursorToPoint:(CGPoint)point;
+/// Moves the cursor as if swiped there and let go, so the magnet applies (debug automation).
+- (void)restCursorAtPoint:(CGPoint)point;
 - (void)stopScrolling;
 
 /// Each returns YES when the event was consumed and must not reach `super`.

@@ -227,6 +227,21 @@ static NSUInteger const kTilesPerRow = 5;
     }];
 }
 
+- (void)configureAsPhoneLink {
+    self.representedHost = @"";
+    self.titleLabel.text = @"Type on Phone";
+    self.hostLabel.text = @"Scan a code with your iPhone";
+    self.accessibilityLabel = @"Type on Phone";
+    UIColor *base = [BrowserTheme accentColor];
+    CGFloat hue = 0.0, saturation = 0.0, brightness = 0.0, alpha = 0.0;
+    [base getHue:&hue saturation:&saturation brightness:&brightness alpha:&alpha];
+    UIColor *deep = [UIColor colorWithHue:fmod(hue + 0.06, 1.0) saturation:MIN(1.0, saturation + 0.15) brightness:brightness * 0.55 alpha:1.0];
+    self.gradientLayer.colors = @[(id)base.CGColor, (id)deep.CGColor];
+    self.monogramLabel.hidden = YES;
+    self.iconView.image = [[BrowserTheme symbolNamed:@"qrcode" pointSize:76.0 weight:UIImageSymbolWeightMedium] imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+    self.iconView.hidden = NO;
+}
+
 - (void)applyFocusAppearance {
     BOOL focused = self.focused;
     self.artworkView.transform = focused ? CGAffineTransformMakeScale(1.1, 1.1) : CGAffineTransformIdentity;
@@ -366,7 +381,9 @@ static NSUInteger const kTilesPerRow = 5;
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.emptyLabel.frame = CGRectMake(200.0, self.topInset, CGRectGetWidth(self.bounds) - 400.0, CGRectGetHeight(self.bounds) - self.topInset - 80.0);
+    // Below the "Your Phone" row, which is all there is before anything has been visited.
+    CGFloat top = self.topInset + 44.0 + 48.0 + 26.0 + kTileHeight + 64.0;
+    self.emptyLabel.frame = CGRectMake(200.0, top, CGRectGetWidth(self.bounds) - 400.0, MAX(0.0, CGRectGetHeight(self.bounds) - top - 120.0));
 }
 
 - (void)reloadContent {
@@ -380,8 +397,11 @@ static NSUInteger const kTilesPerRow = 5;
     if (self.recents.count > 0) {
         [sections addObject:@{ @"title": @"Recently Visited", @"entries": self.recents, @"favorite": @NO }];
     }
+    BOOL empty = sections.count == 0;
+    [sections addObject:@{ @"title": @"Your Phone", @"entries": @[], @"favorite": @NO, @"phone": @YES }];
     self.sections = sections;
-    self.emptyLabel.hidden = sections.count > 0;
+    self.emptyLabel.hidden = !empty;
+    [self setNeedsLayout];
     [self.collectionView reloadData];
 }
 
@@ -393,13 +413,21 @@ static NSUInteger const kTilesPerRow = 5;
     return (NSInteger)self.sections.count;
 }
 
+- (BOOL)isPhoneSection:(NSInteger)section {
+    return [self.sections[(NSUInteger)section][@"phone"] boolValue];
+}
+
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
-    return (NSInteger)[self entriesInSection:section].count;
+    return [self isPhoneSection:section] ? 1 : (NSInteger)[self entriesInSection:section].count;
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     BrowserSiteTileCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:kTileCellIdentifier forIndexPath:indexPath];
-    [cell configureWithEntry:[self entriesInSection:indexPath.section][(NSUInteger)indexPath.item]];
+    if ([self isPhoneSection:indexPath.section]) {
+        [cell configureAsPhoneLink];
+    } else {
+        [cell configureWithEntry:[self entriesInSection:indexPath.section][(NSUInteger)indexPath.item]];
+    }
     return cell;
 }
 
@@ -410,6 +438,10 @@ static NSUInteger const kTilesPerRow = 5;
 }
 
 - (void)collectionView:(UICollectionView *)collectionView didSelectItemAtIndexPath:(NSIndexPath *)indexPath {
+    if ([self isPhoneSection:indexPath.section]) {
+        [self.delegate startPageViewDidSelectPhoneLink:self];
+        return;
+    }
     [self.delegate startPageView:self didSelectEntry:[self entriesInSection:indexPath.section][(NSUInteger)indexPath.item]];
 }
 
@@ -422,7 +454,7 @@ static NSUInteger const kTilesPerRow = 5;
         return;
     }
     NSIndexPath *indexPath = [self.collectionView indexPathForCell:(UICollectionViewCell *)focusedView];
-    if (indexPath == nil) {
+    if (indexPath == nil || [self isPhoneSection:indexPath.section]) {
         return;
     }
     BOOL isFavorite = [self.sections[(NSUInteger)indexPath.section][@"favorite"] boolValue];

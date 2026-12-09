@@ -3,6 +3,7 @@
 #import "BrowserLibraryStore.h"
 #import "BrowserNavigationService.h"
 #import "BrowserPanelViewController.h"
+#import "BrowserTextEntryViewController.h"
 #import "BrowserVideoPlaybackCoordinator.h"
 #import "BrowserWebView.h"
 
@@ -13,6 +14,33 @@ static NSString *BrowserActionString(id value) {
 static BOOL BrowserActionBool(id value) {
     return [value respondsToSelector:@selector(boolValue)] && [value boolValue];
 }
+
+/// What is on screen above the page: visible windows, their direct subviews and presented
+/// screens. When WebKit opens its own list for a drop-down, this changes.
+static NSString *BrowserOverlaySignature(void) {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.hidden || window.alpha < 0.01) {
+                continue;
+            }
+            NSUInteger depth = 0;
+            UIViewController *top = window.rootViewController;
+            while (top.presentedViewController != nil) {
+                top = top.presentedViewController;
+                depth += 1;
+            }
+            [parts addObject:[NSString stringWithFormat:@"%p/%lu/%lu", window, (unsigned long)window.subviews.count, (unsigned long)depth]];
+        }
+    }
+    return [parts componentsJoinedByString:@","];
+}
+
+/// How long WebKit gets to open its own list before the app offers one.
+static NSTimeInterval const kSelectListGrace = 0.45;
 
 @interface BrowserPageActionCoordinator ()
 
@@ -78,6 +106,7 @@ static BOOL BrowserActionBool(id value) {
 
 - (void)clickAtPoint:(CGPoint)point webView:(BrowserWebView *)webView {
     __weak typeof(self) weakSelf = self;
+    NSString *overlayBefore = BrowserOverlaySignature();
     [webView performPointCommand:@"click" atPoint:point data:nil completion:^(NSDictionary *result) {
         typeof(self) strongSelf = weakSelf;
         if (strongSelf == nil || result == nil) {
@@ -87,7 +116,17 @@ static BOOL BrowserActionBool(id value) {
         if ([action isEqualToString:@"edit"]) {
             NSDictionary *editable = [result[@"editable"] isKindOfClass:[NSDictionary class]] ? result[@"editable"] : @{};
             if ([BrowserActionString(editable[@"kind"]) isEqualToString:@"select"]) {
-                [strongSelf presentOptionsForSelect:editable point:point webView:webView];
+                // On an Apple TV the click itself can make WebKit open its own list right at
+                // the drop-down. That list is the one to use; the app's list is only for when
+                // nothing opens.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSelectListGrace * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    NSString *overlayNow = BrowserOverlaySignature();
+                    if (![overlayNow isEqualToString:overlayBefore]) {
+                        NSLog(@"[Browser] Drop-down opened its own list (%@ -> %@)", overlayBefore, overlayNow);
+                        return;
+                    }
+                    [weakSelf presentOptionsForSelect:editable point:point webView:webView];
+                });
             } else {
                 [strongSelf presentTextEntryForField:editable point:point webView:webView];
             }
@@ -146,41 +185,26 @@ static BOOL BrowserActionBool(id value) {
     BOOL canSubmit = BrowserActionBool(field[@"hasForm"]) || isSearch;
     BOOL multiline = BrowserActionBool(field[@"multiline"]);
 
-    NSString *title = label.length > 0 ? label : (isSearch ? @"Search" : @"Enter Text");
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.keyboardType = [self keyboardTypeForFieldType:fieldType];
-        textField.placeholder = placeholder.length > 0 ? placeholder : title;
-        textField.secureTextEntry = [fieldType isEqualToString:@"password"];
-        textField.text = BrowserActionString(field[@"value"]);
-        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        textField.autocorrectionType = UITextAutocorrectionTypeNo;
-        textField.returnKeyType = canSubmit ? (isSearch ? UIReturnKeySearch : UIReturnKeyGo) : UIReturnKeyDone;
-    }];
+    NSString *title = label.length > 0 ? label : ([fieldType isEqualToString:@"password"] ? @"Password" : (isSearch ? @"Search" : @"Enter Text"));
+    BrowserTextEntryConfiguration *configuration = [BrowserTextEntryConfiguration new];
+    configuration.title = title;
+    configuration.message = webView.request.URL.host;
+    configuration.placeholder = placeholder.length > 0 ? placeholder : title;
+    configuration.text = BrowserActionString(field[@"value"]);
+    configuration.keyboardType = [self keyboardTypeForFieldType:fieldType];
+    configuration.secure = [fieldType isEqualToString:@"password"];
+    configuration.multiline = multiline;
+    configuration.returnKeyType = canSubmit ? (isSearch ? UIReturnKeySearch : UIReturnKeyGo) : UIReturnKeyDone;
+    configuration.phoneInputType = [@[@"url", @"email", @"tel", @"number", @"search"] containsObject:fieldType] ? fieldType : @"text";
+    BOOL offersSubmit = canSubmit && !multiline;
+    configuration.actionTitles = offersSubmit ? @[isSearch ? @"Search" : @"Submit", @"Fill In Only"] : @[@"Done"];
+    configuration.returnPerformsPreferredAction = offersSubmit && isSearch;
 
-    __weak typeof(alert) weakAlert = alert;
-    void (^commit)(BOOL) = ^(BOOL submit) {
-        NSString *text = weakAlert.textFields.firstObject.text ?: @"";
+    BrowserTextEntryViewController *entry = [[BrowserTextEntryViewController alloc] initWithConfiguration:configuration completion:^(NSString *text, NSUInteger actionIndex) {
+        BOOL submit = offersSubmit && actionIndex == 0;
         [webView performPointCommand:@"setText" atPoint:point data:@{ @"text": text, @"submit": @(submit) } completion:nil];
-    };
-    if (canSubmit && !multiline) {
-        UIAlertAction *submitAction = [UIAlertAction actionWithTitle:isSearch ? @"Search" : @"Submit" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            commit(YES);
-        }];
-        [alert addAction:submitAction];
-        alert.preferredAction = submitAction;
-        [alert addAction:[UIAlertAction actionWithTitle:@"Fill In Only" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            commit(NO);
-        }]];
-    } else {
-        UIAlertAction *doneAction = [UIAlertAction actionWithTitle:@"Done" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-            commit(NO);
-        }];
-        [alert addAction:doneAction];
-        alert.preferredAction = doneAction;
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [self.host browserPresentViewController:alert];
+    }];
+    [self.host browserPresentViewController:entry];
 }
 
 - (void)presentOptionsForSelect:(NSDictionary *)field point:(CGPoint)point webView:(BrowserWebView *)webView {

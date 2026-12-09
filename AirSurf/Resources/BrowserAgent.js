@@ -219,6 +219,8 @@
   var fakeSources = {};
   var fakeSourceCount = 0;
   var mediaSrcDescriptor = null;
+  var nativeRemoveAttribute = Element.prototype.removeAttribute;
+  var nativeLoad = window.HTMLMediaElement ? HTMLMediaElement.prototype.load : null;
 
   function log(text) { post({ t: 'log', msg: String(text) }); }
 
@@ -257,6 +259,14 @@
   /// Points the real element at `url`, keeping position and play state.
   function switchNativeSource(media, url) {
     if (!url || media.__tvbNativeURL === url) { return; }
+    if (!media.__tvbNativeURL && !media.__tvbPendingPlay) {
+      // Not playing in the page yet: fetch the stream once it is played here, not now. It may
+      // well be the Apple TV player that plays it, and some film CDNs block a viewer who opens
+      // a stream several times within a few minutes.
+      media.__tvbParkedURL = url;
+      return;
+    }
+    media.__tvbParkedURL = '';
     var hadSource = !!media.__tvbNativeURL;
     // Same stream in another quality: keep the place. A new stream (another episode) starts
     // where its player asks via hls.startLoad(position), if it asks.
@@ -646,6 +656,7 @@
     HTMLMediaElement.prototype.play = function () {
       if (this.__tvbSource && !this.__tvbNativeURL) {
         this.__tvbPendingPlay = true;
+        if (this.__tvbParkedURL) { switchNativeSource(this, this.__tvbParkedURL); }
         return Promise.resolve();
       }
       return play.apply(this, arguments);
@@ -773,19 +784,95 @@
     try {
       document.addEventListener(type, function (event) {
         var element = event.target;
-        if (element && element.tagName === 'VIDEO') { noteVideo(element, type); }
+        if (element && element.tagName === 'VIDEO') { noteVideo(element, type); watchAudioTracks(element); }
       }, true);
     } catch (e) {}
   });
+
+  // Players that play HLS natively (no hls.js) switch voice-over by enabling one of the
+  // video's own audio tracks. WebKit may report more than one as enabled, so remember the
+  // one switched on most recently.
+  function enabledTracks(list) {
+    var out = [];
+    for (var i = 0; i < list.length; i++) { out.push(!!list[i].enabled); }
+    return out;
+  }
+
+  function watchAudioTracks(video) {
+    var list = video.audioTracks;
+    if (!list || video.__tvbAudioWatched || typeof list.addEventListener !== 'function') { return; }
+    video.__tvbAudioWatched = true;
+    var before = enabledTracks(list);
+    var update = function () {
+      var now = enabledTracks(list);
+      for (var i = 0; i < now.length; i++) {
+        if (now[i] && !before[i]) { video.__tvbAudioPick = i; }
+      }
+      before = now;
+    };
+    list.addEventListener('change', update);
+    list.addEventListener('addtrack', function () { before = enabledTracks(list); });
+  }
+
+  /// The voice-over playing in such a player, for the Apple TV player.
+  function nativeAudioChoice(video) {
+    var list = video && video.audioTracks;
+    if (!list || list.length < 2) { return null; }
+    var index = video.__tvbAudioPick;
+    if (!(typeof index === 'number' && list[index] && list[index].enabled)) {
+      index = -1;
+      for (var i = 0; i < list.length && index < 0; i++) { if (list[i].enabled) { index = i; } }
+    }
+    if (index < 0) { return null; }
+    return { name: String(list[index].label || ''), lang: String(list[index].language || ''),
+             index: index, count: list.length };
+  }
+
+  /// What the Apple TV player should carry over from a video the page plays without hls.js.
+  function nativeChoices(video, url) {
+    var audio = /^https?:/i.test(url) ? nativeAudioChoice(video) : null;
+    return audio ? { master: url, audio: audio } : null;
+  }
+
+  /// Stops the page's copy of a stream handed to the Apple TV player from downloading
+  /// alongside it; playing it in the page again picks up from the same place.
+  function parkNativeSource(media) {
+    var url = media.__tvbNativeURL;
+    if (!url) { return; }
+    media.__tvbParkedURL = url;
+    media.__tvbPendingSeek = media.currentTime || 0;
+    media.__tvbPendingPlay = false;
+    media.__tvbNativeURL = '';
+    try {
+      nativeRemoveAttribute.call(media, 'src');
+      if (nativeLoad) { nativeLoad.call(media); }
+    } catch (e) {}
+    log('bridge: page copy of the stream stopped');
+  }
 
   function pauseAll() {
     var elements = document.querySelectorAll('video, audio');
     for (var i = 0; i < elements.length; i++) {
       try { elements[i].pause(); } catch (e) {}
+      try { parkNativeSource(elements[i]); } catch (e) {}
     }
     var frames = document.querySelectorAll('iframe, frame');
     for (var j = 0; j < frames.length; j++) {
       try { frames[j].contentWindow.postMessage({ __tvb: TOKEN, cmd: 'pauseAll' }, '*'); } catch (e) {}
+    }
+  }
+
+  /// Reloads the frame showing `url` (wherever it is nested), so its player fetches the
+  /// stream again. Film sites hand out stream links that stop working after a few minutes.
+  function reloadFrame(url) {
+    if (!url) { return; }
+    if (String(location.href) === url) {
+      try { location.reload(); } catch (e) {}
+      return;
+    }
+    var frames = document.querySelectorAll('iframe, frame');
+    for (var j = 0; j < frames.length; j++) {
+      try { frames[j].contentWindow.postMessage({ __tvb: TOKEN, cmd: 'reloadFrame', url: url }, '*'); } catch (e) {}
     }
   }
 
@@ -822,6 +909,8 @@
         message.hls = hlsChoices(hls);
         message.src = message.hls.master;
         message.blob = false;
+      } else if (nativeChoices(video, message.src)) {
+        message.hls = nativeChoices(video, message.src);
       }
       var subtitles = pageSubtitles(video, hls);
       if (subtitles.length) { message.subtitles = subtitles; }
@@ -1016,7 +1105,11 @@
       info.multiline = (tag === 'textarea' || !!target.isContentEditable);
       info.value = (typeof target.value === 'string') ? target.value : String(target.textContent || '');
       info.placeholder = String(target.placeholder || target.getAttribute('aria-label') || '');
-      info.label = String(target.title || target.getAttribute('aria-label') || target.name || target.placeholder || '');
+      // What a person would read as the field's name; the `name` attribute (q, user, pass) is
+      // for the server, not for people.
+      var labelText = '';
+      try { if (target.labels && target.labels.length) { labelText = String(target.labels[0].textContent || '').replace(/\s+/g, ' ').trim(); } } catch (e) {}
+      info.label = String(target.title || target.getAttribute('aria-label') || labelText || target.placeholder || '').slice(0, 80);
       info.hasForm = !!target.form;
     } else {
       return null;
@@ -1061,6 +1154,8 @@
         metrics.hls = hlsChoices(videoHls);
         metrics.src = metrics.hls.master;
         metrics.blob = false;
+      } else if (nativeChoices(video, metrics.src)) {
+        metrics.hls = nativeChoices(video, metrics.src);
       }
       var videoSubtitles = pageSubtitles(video, videoHls);
       if (videoSubtitles.length) { metrics.subtitles = videoSubtitles; }
@@ -1095,6 +1190,90 @@
       if (extra) { for (var key in extra) { init[key] = extra[key]; } }
       return target.dispatchEvent(new Constructor(type, init));
     } catch (e) { return true; }
+  }
+
+  // Pointer magnet. Looks around the point for the nearest button or link and returns its
+  // rectangle in the coordinates native code used for the point (see api.point), so the cursor
+  // can glide onto it. data: r = radius in view points; __vs = top frame CSS px per view point;
+  // __ox, __oy, __s = this frame's offset and scale inside the top frame (added on each relay).
+  var MAGNET_MAX_WIDTH = 900, MAGNET_MAX_HEIGHT = 300; // view points; bigger things don't attract
+
+  function interactiveTarget(element) {
+    var target = closest(element, INTERACTIVE);
+    if (!target) {
+      if (!pointerCursor(element)) { return null; }
+      // `cursor: pointer` is inherited, so climb to the element that actually is the button,
+      // stopping before a container that is much bigger than it.
+      target = element;
+      while (target.parentElement && pointerCursor(target.parentElement)) {
+        var inner = target.getBoundingClientRect(), outer = target.parentElement.getBoundingClientRect();
+        if (outer.width * outer.height > 4 * Math.max(1, inner.width * inner.height)) { break; }
+        target = target.parentElement;
+      }
+    }
+    if (target === document.documentElement || target === document.body) { return null; }
+    return target;
+  }
+
+  // Bounding rectangle in this agent frame's viewport, through same-origin child frames.
+  function rectInFrame(element) {
+    var r = element.getBoundingClientRect();
+    var rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+    var win = element.ownerDocument.defaultView, guard = 0;
+    while (win && win !== window && guard++ < 12) {
+      var frame = null;
+      try { frame = win.frameElement; } catch (e) { frame = null; }
+      if (!frame) { return null; }
+      var fr = frame.getBoundingClientRect();
+      var sx = frame.offsetWidth ? fr.width / frame.offsetWidth : 1;
+      var sy = frame.offsetHeight ? fr.height / frame.offsetHeight : 1;
+      rect = { left: fr.left + ((frame.clientLeft || 0) + rect.left) * sx,
+               top: fr.top + ((frame.clientTop || 0) + rect.top) * sy,
+               width: rect.width * sx, height: rect.height * sy };
+      win = win.parent;
+    }
+    return rect;
+  }
+
+  function visibleInViewport(rect) {
+    return rect.left + rect.width > 0 && rect.top + rect.height > 0 &&
+           rect.left < window.innerWidth && rect.top < window.innerHeight;
+  }
+
+  function magnet(x, y, data) {
+    data = data || {};
+    var viewScale = Number(data.__vs) || 1, frameScale = Number(data.__s) || 1;
+    var ox = Number(data.__ox) || 0, oy = Number(data.__oy) || 0;
+    // Radius in this frame's CSS px.
+    var radius = (Number(data.r) || 44) * viewScale / frameScale;
+    var samples = [[0, 0]];
+    for (var ring = 1; ring <= 2; ring++) {
+      var distance = radius * ring / 2;
+      for (var step = 0; step < 8; step++) {
+        var angle = step * Math.PI / 4;
+        samples.push([Math.cos(angle) * distance, Math.sin(angle) * distance]);
+      }
+    }
+    var best = null, bestDistance = Infinity, seen = [];
+    for (var i = 0; i < samples.length; i++) {
+      var hit = hitTest(document, x + samples[i][0], y + samples[i][1], 0);
+      if (!hit || !hit.element || isFrameElement(hit.element)) { continue; }
+      var target = interactiveTarget(hit.element);
+      if (!target || seen.indexOf(target) >= 0) { continue; }
+      seen.push(target);
+      var rect = rectInFrame(target);
+      if (!rect || rect.width < 4 || rect.height < 4 || !visibleInViewport(rect)) { continue; }
+      var dx = Math.max(rect.left - x, 0, x - (rect.left + rect.width));
+      var dy = Math.max(rect.top - y, 0, y - (rect.top + rect.height));
+      var gap = Math.sqrt(dx * dx + dy * dy);
+      if (gap === 0) { return { inside: true }; } // already on a button: stay put
+      // Into view points: this frame -> top frame -> native view.
+      var view = { x: (ox + frameScale * rect.left) / viewScale, y: (oy + frameScale * rect.top) / viewScale,
+                   w: frameScale * rect.width / viewScale, h: frameScale * rect.height / viewScale };
+      if (view.w > MAGNET_MAX_WIDTH || view.h > MAGNET_MAX_HEIGHT) { continue; }
+      if (gap <= radius && gap < bestDistance) { best = view; bestDistance = gap; }
+    }
+    return best ? { target: best } : {};
   }
 
   function hover(element, x, y) {
@@ -1232,8 +1411,20 @@
 
     if (isFrameElement(element) && !frameDocument(element)) {
       var point = pointInFrame(element, hit.x, hit.y);
+      // Tell the child frame where it sits in the top frame, for answers given in view
+      // coordinates (the magnet): top = __ox + __s * childX.
+      var relayData = {};
+      if (data && typeof data === 'object') { for (var key in data) { relayData[key] = data[key]; } }
+      var frameRect = rectInFrame(element);
+      if (frameRect) {
+        var frameScale = element.offsetWidth ? frameRect.width / element.offsetWidth : 1;
+        var parentScale = Number(relayData.__s) || 1;
+        relayData.__ox = (Number(relayData.__ox) || 0) + parentScale * (frameRect.left + (element.clientLeft || 0) * frameScale);
+        relayData.__oy = (Number(relayData.__oy) || 0) + parentScale * (frameRect.top + (element.clientTop || 0) * frameScale);
+        relayData.__s = parentScale * frameScale;
+      }
       try {
-        element.contentWindow.postMessage({ __tvb: TOKEN, cmd: command, x: point.x, y: point.y, id: id, data: data || null }, '*');
+        element.contentWindow.postMessage({ __tvb: TOKEN, cmd: command, x: point.x, y: point.y, id: id, data: relayData }, '*');
         return 'relay';
       } catch (e) {}
     }
@@ -1242,6 +1433,7 @@
     var px = hit ? hit.x : x, py = hit ? hit.y : y;
     switch (command) {
       case 'hover': result = hover(element, px, py); break;
+      case 'magnet': result = magnet(x, y, data); break;
       case 'click': result = click(element, px, py); break;
       case 'context': result = describe(element, px, py); result.action = 'context'; break;
       case 'setText': result = setText(data); break;
@@ -1259,6 +1451,7 @@
     if (!data || typeof data !== 'object' || data.__tvb !== TOKEN) { return; }
     event.stopImmediatePropagation();
     if (data.cmd === 'pauseAll') { pauseAll(); return; }
+    if (data.cmd === 'reloadFrame') { reloadFrame(String(data.url || '')); return; }
     try { handlePoint(data.cmd, Number(data.x) || 0, Number(data.y) || 0, data.id, data.data); } catch (e) {
       post({ t: 'point', id: data.id, cmd: data.cmd, result: { error: String(e) } });
     }
@@ -1270,12 +1463,14 @@
     point: function (token, command, viewX, viewY, viewWidth, id, data) {
       if (token !== TOKEN) { return 'denied'; }
       var scale = (viewWidth > 0 && window.innerWidth > 0) ? (window.innerWidth / viewWidth) : 1;
+      if (data && typeof data === 'object') { data.__vs = scale; }
       try { return handlePoint(command, viewX * scale, viewY * scale, id, data || null); } catch (e) {
         post({ t: 'point', id: id, cmd: command, result: { error: String(e) } });
         return 'error';
       }
     },
     pauseAll: function (token) { if (token === TOKEN) { pauseAll(); } return true; },
+    reloadFrame: function (token, url) { if (token === TOKEN) { reloadFrame(String(url || '')); } return true; },
     pageInfo: function (token) {
       if (token !== TOKEN) { return ''; }
       var color = '';

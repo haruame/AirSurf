@@ -90,6 +90,11 @@
     [items addObject:[BrowserPanelItem itemWithTitle:@"Search or Enter Website" symbolName:@"magnifyingglass" handler:^{
         [weakSelf.host browserShowAddressEntry];
     }]];
+    BrowserPanelItem *phoneItem = [BrowserPanelItem itemWithTitle:@"Type on Phone" symbolName:@"iphone" handler:^{
+        [weakSelf.host browserShowAddressEntry];
+    }];
+    phoneItem.subtitle = @"Scan a code and send a website from your iPhone";
+    [items addObject:phoneItem];
     if (!host.browserShowingStartPage && host.browserWebView.request.URL != nil) {
         BOOL isFavorite = [host browserCurrentPageIsFavorite];
         [items addObject:[BrowserPanelItem itemWithTitle:isFavorite ? @"Remove from Favorites" : @"Add to Favorites"

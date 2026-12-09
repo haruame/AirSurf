@@ -13,6 +13,7 @@
 #import "BrowserTabCoordinator.h"
 #import "BrowserTabOverviewController.h"
 #import "BrowserTabViewModel.h"
+#import "BrowserTextEntryViewController.h"
 #import "BrowserTheme.h"
 #import "BrowserTopBarView.h"
 #import "BrowserVideoPlaybackCoordinator.h"
@@ -160,17 +161,19 @@ static CGFloat const kToolbarRevealEdge = 28.0;
 /// Test hook for the simulator, where there is no way to script the Siri Remote:
 ///   -DebugURL <url>           open a page at launch
 ///   -DebugClicks "x,y@s;..."  click screen point (x,y) s seconds after launch
+///   -DebugPoints "x,y@s;..."  move the cursor to (x,y) and let it rest there (magnet test)
 ///   -DebugMenu <s>            open the menu after s seconds
 - (BOOL)runDebugAutomationIfRequested {
     static BOOL ran = NO;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSString *URLString = [defaults stringForKey:@"DebugURL"];
     NSString *clicks = [defaults stringForKey:@"DebugClicks"];
+    NSString *points = [defaults stringForKey:@"DebugPoints"];
     double menuDelay = [defaults doubleForKey:@"DebugMenu"];
     NSString *scroll = [defaults stringForKey:@"DebugScroll"];
     NSString *evaluation = [defaults stringForKey:@"DebugEval"];
     NSString *actions = [defaults stringForKey:@"DebugActions"];
-    if (ran || (URLString.length == 0 && clicks.length == 0 && menuDelay <= 0.0 && actions.length == 0)) {
+    if (ran || (URLString.length == 0 && clicks.length == 0 && points.length == 0 && menuDelay <= 0.0 && actions.length == 0)) {
         return NO;
     }
     ran = YES;
@@ -199,6 +202,18 @@ static CGFloat const kToolbarRevealEdge = 28.0;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(scrollParts[1].doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self.tabCoordinator.activeWebView.scrollView setContentOffset:CGPointMake(0.0, scrollParts[0].doubleValue) animated:NO];
             NSLog(@"[Debug] scrolled to %@", scrollParts[0]);
+        });
+    }
+    for (NSString *step in [points componentsSeparatedByString:@";"]) {
+        NSArray<NSString *> *parts = [step componentsSeparatedByString:@"@"];
+        NSArray<NSString *> *coordinates = [parts.firstObject componentsSeparatedByString:@","];
+        if (parts.count != 2 || coordinates.count != 2) {
+            continue;
+        }
+        CGPoint point = CGPointMake(coordinates[0].doubleValue, coordinates[1].doubleValue);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(parts[1].doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSLog(@"[Debug] cursor rests at %@", NSStringFromCGPoint(point));
+            [self.inputController restCursorAtPoint:point];
         });
     }
     NSRange separator = [evaluation rangeOfString:@"@" options:NSBackwardsSearch];
@@ -500,6 +515,32 @@ static CGFloat const kToolbarRevealEdge = 28.0;
     }];
 }
 
+- (void)inputControllerFindMagnetTargetNearPoint:(CGPoint)point radius:(CGFloat)radius completion:(void (^)(CGRect))completion {
+    CGPoint webPoint = CGPointZero;
+    BrowserWebView *webView = self.tabCoordinator.activeWebView;
+    if ([self pointIsOnToolbar:point] || ![self webPoint:&webPoint forPoint:point]) {
+        completion(CGRectNull);
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [webView performPointCommand:@"magnet" atPoint:webPoint data:@{ @"r": @(radius) } completion:^(NSDictionary *result) {
+        NSDictionary *target = [result[@"target"] isKindOfClass:[NSDictionary class]] ? result[@"target"] : nil;
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || target == nil || webView != strongSelf.tabCoordinator.activeWebView) {
+            completion(CGRectNull);
+            return;
+        }
+        CGRect rect = CGRectMake([target[@"x"] doubleValue], [target[@"y"] doubleValue], [target[@"w"] doubleValue], [target[@"h"] doubleValue]);
+        // Only the part of the target that is actually visible can be landed on.
+        rect = CGRectIntersection([webView convertRect:rect toView:strongSelf.view], [strongSelf.view convertRect:webView.bounds fromView:webView]);
+        if (CGRectIsNull(rect) || [strongSelf pointIsOnToolbar:CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect))]) {
+            completion(CGRectNull);
+            return;
+        }
+        completion(rect);
+    }];
+}
+
 - (void)inputControllerDidClickAtPoint:(CGPoint)point {
     if ([self pointIsOnToolbar:point]) {
         [self.topBar activateAtPoint:[self.view convertPoint:point toView:self.topBar]];
@@ -749,6 +790,10 @@ static CGFloat const kToolbarRevealEdge = 28.0;
     [self browserLoadURLString:entry.URLString];
 }
 
+- (void)startPageViewDidSelectPhoneLink:(BrowserStartPageView *)startPageView {
+    [self browserShowAddressEntry];
+}
+
 - (void)startPageView:(BrowserStartPageView *)startPageView didRequestActionsForEntry:(BrowserLibraryEntry *)entry isFavorite:(BOOL)isFavorite {
     [self.menuCoordinator showActionsForURLString:entry.URLString title:entry.title isFavorite:isFavorite];
 }
@@ -856,22 +901,17 @@ static CGFloat const kToolbarRevealEdge = 28.0;
     BrowserWebView *webView = self.tabCoordinator.activeWebView;
     NSString *currentURLString = [self showingStartPage] ? @"" : (webView.request.URL.absoluteString ?: @"");
     NSString *engine = [BrowserPreferencesStore nameForSearchEngine:self.preferencesStore.searchEngine];
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Search or Enter Website"
-                                                                   message:[NSString stringWithFormat:@"Type an address, or words to search with %@.", engine]
-                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.keyboardType = UIKeyboardTypeWebSearch;
-        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        textField.autocorrectionType = UITextAutocorrectionTypeNo;
-        textField.returnKeyType = UIReturnKeyGo;
-        textField.placeholder = @"example.com or search words";
-        textField.text = currentURLString;
-        textField.clearButtonMode = UITextFieldViewModeAlways;
-    }];
+    BrowserTextEntryConfiguration *configuration = [BrowserTextEntryConfiguration new];
+    configuration.title = @"Search or Enter Website";
+    configuration.message = [NSString stringWithFormat:@"Type an address, or words to search with %@.", engine];
+    configuration.placeholder = @"example.com or search words";
+    configuration.text = currentURLString;
+    configuration.keyboardType = UIKeyboardTypeWebSearch;
+    configuration.returnKeyType = UIReturnKeyGo;
+    configuration.actionTitles = @[@"Go"];
+    configuration.returnPerformsPreferredAction = YES;
     __weak typeof(self) weakSelf = self;
-    __weak typeof(alert) weakAlert = alert;
-    UIAlertAction *go = [UIAlertAction actionWithTitle:@"Go" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
-        NSString *input = weakAlert.textFields.firstObject.text ?: @"";
+    BrowserTextEntryViewController *entry = [[BrowserTextEntryViewController alloc] initWithConfiguration:configuration completion:^(NSString *input, __unused NSUInteger actionIndex) {
         if ([input isEqualToString:currentURLString] && currentURLString.length > 0) {
             return;
         }
@@ -884,10 +924,7 @@ static CGFloat const kToolbarRevealEdge = 28.0;
         }
         [weakSelf browserLoadRequest:request];
     }];
-    [alert addAction:go];
-    alert.preferredAction = go;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [self browserPresentViewController:alert];
+    [self browserPresentViewController:entry];
 }
 
 - (BOOL)browserCurrentPageIsFavorite {

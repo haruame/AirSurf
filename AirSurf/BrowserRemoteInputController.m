@@ -1,12 +1,19 @@
 #import "BrowserRemoteInputController.h"
 
 #import "BrowserCursorView.h"
+#import "BrowserTheme.h"
 
 static NSTimeInterval const kHoldDuration = 0.55;
 static CGFloat const kScrollGain = 1.6;
 static CGFloat const kEdgeScrollGain = 1.8;
 static CGFloat const kInertiaDecayPerFrame = 0.955;
 static CGFloat const kInertiaMinimumVelocity = 30.0;
+// Magnet: once the cursor rests this long, it glides onto a button within this distance.
+static NSTimeInterval const kMagnetRestDelay = 0.12;
+static CGFloat const kMagnetRadius = 36.0;
+// Targets narrower than this are entered at their centre; wider ones just past the near edge.
+static CGFloat const kMagnetCentreBelowSide = 72.0;
+static CGFloat const kMagnetEdgeInset = 14.0;
 
 @interface BrowserRemoteInputController ()
 
@@ -32,6 +39,8 @@ static CGFloat const kInertiaMinimumVelocity = 30.0;
 @property (nonatomic) CFTimeInterval lastDirectSelectTimestamp;
 @property (nonatomic) CFTimeInterval pointerActivatedTimestamp;
 @property (nonatomic) BOOL pointerWasActive;
+/// Bumped whenever the cursor moves, so a magnet answer for an old position is ignored.
+@property (nonatomic) NSUInteger magnetGeneration;
 
 @end
 
@@ -63,6 +72,7 @@ static CGFloat const kInertiaMinimumVelocity = 30.0;
     }
     self.pointerWasActive = active;
     if (!active) {
+        [self cancelMagnet];
         [self cancelHolds];
         [self stopScrolling];
         self.hasLastTouchLocation = NO;
@@ -76,6 +86,7 @@ static CGFloat const kInertiaMinimumVelocity = 30.0;
     }
     _scrollModeEnabled = scrollModeEnabled;
     self.hasLastTouchLocation = NO;
+    [self cancelMagnet];
     [self stopScrolling];
     self.cursorView.style = scrollModeEnabled ? BrowserCursorStyleScroll : BrowserCursorStyleDefault;
     [self.host inputControllerScrollModeDidChange:scrollModeEnabled];
@@ -92,6 +103,7 @@ static CGFloat const kInertiaMinimumVelocity = 30.0;
 }
 
 - (void)moveCursorToPoint:(CGPoint)point {
+    [self cancelMagnet];
     CGRect bounds = self.rootView.bounds;
     point.x = MIN(MAX(point.x, 0.0), CGRectGetWidth(bounds));
     point.y = MIN(MAX(point.y, 0.0), CGRectGetHeight(bounds));
@@ -221,6 +233,7 @@ static CGFloat const kInertiaMinimumVelocity = 30.0;
     }
     // A finger landing stops any coasting immediately.
     [self stopScrolling];
+    [self cancelMagnet];
     self.hasLastTouchLocation = NO;
     return YES;
 }
@@ -266,7 +279,68 @@ static CGFloat const kInertiaMinimumVelocity = 30.0;
         [self scrollBy:CGPointMake(overflow.x * kEdgeScrollGain, overflow.y * kEdgeScrollGain) trackVelocityWithInterval:interval];
     }
     [self.host inputControllerCursorDidMoveToPoint:clamped];
+    [self scheduleMagnet];
     return YES;
+}
+
+#pragma mark Magnet
+
+- (void)restCursorAtPoint:(CGPoint)point {
+    [self moveCursorToPoint:point];
+    [self scheduleMagnet];
+}
+
+- (void)cancelMagnet {
+    self.magnetGeneration += 1;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(magnetRestTimerFired) object:nil];
+}
+
+- (void)scheduleMagnet {
+    [self cancelMagnet];
+    [self performSelector:@selector(magnetRestTimerFired) withObject:nil afterDelay:kMagnetRestDelay];
+}
+
+- (void)magnetRestTimerFired {
+    if (self.scrollModeEnabled || self.selectPressActive || ![self.host inputControllerPointerIsActive]) {
+        return;
+    }
+    NSUInteger generation = self.magnetGeneration;
+    CGPoint origin = self.cursorPoint;
+    __weak typeof(self) weakSelf = self;
+    [self.host inputControllerFindMagnetTargetNearPoint:origin radius:kMagnetRadius completion:^(CGRect target) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || generation != strongSelf.magnetGeneration || CGRectIsNull(target) || CGRectIsEmpty(target)) {
+            return;
+        }
+        if (strongSelf.scrollModeEnabled || strongSelf.selectPressActive || ![strongSelf.host inputControllerPointerIsActive]) {
+            return;
+        }
+        CGPoint landing = [strongSelf magnetLandingPointForTarget:target from:origin];
+        if (hypot(landing.x - origin.x, landing.y - origin.y) < 1.0) {
+            return;
+        }
+#if DEBUG
+        NSLog(@"[Magnet] %@ -> %@ (target %@)", NSStringFromCGPoint(origin), NSStringFromCGPoint(landing), NSStringFromCGRect(target));
+#endif
+        [BrowserTheme animateQuick:^{
+            strongSelf.cursorView.center = landing;
+        }];
+        [strongSelf.host inputControllerCursorDidMoveToPoint:landing];
+    }];
+}
+
+/// Small targets are entered at their centre. On wider ones the cursor only crosses the near
+/// edge, so a long link or a text field is not yanked across.
+- (CGPoint)magnetLandingPointForTarget:(CGRect)target from:(CGPoint)point {
+    CGFloat (^axis)(CGFloat, CGFloat, CGFloat) = ^CGFloat(CGFloat value, CGFloat minimum, CGFloat length) {
+        if (length < kMagnetCentreBelowSide) {
+            return minimum + length / 2.0;
+        }
+        CGFloat inset = MIN(kMagnetEdgeInset, length / 2.0);
+        return MIN(MAX(value, minimum + inset), minimum + length - inset);
+    };
+    return CGPointMake(axis(point.x, CGRectGetMinX(target), CGRectGetWidth(target)),
+                       axis(point.y, CGRectGetMinY(target), CGRectGetHeight(target)));
 }
 
 - (BOOL)handleTouchesEnded:(NSSet<UITouch *> *)touches {

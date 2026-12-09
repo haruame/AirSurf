@@ -39,6 +39,9 @@ What you get
   the page come along. Next time, the video picks up where you stopped.
 - **Fewer ads and pop-ups.** Thousands of ad and tracking sites are blocked, and pages can't open pop-ups
   you didn't ask for.
+- **Type on your phone.** Wherever the TV asks for text (the address bar, a site's search box, a login
+  form) it also shows a QR code. Scan it with your iPhone camera, type there, and the text lands on the
+  TV.
 - **Your tabs stay put.** Open tabs, favourites and site logins are still there after you close the app.
 
 Installing
@@ -71,7 +74,7 @@ Using the remote
 
 | On a page | |
 |---|---|
-| Swipe | Move the pointer. Pushing it past a screen edge scrolls the page. |
+| Swipe | Move the pointer. Pushing it past a screen edge scrolls the page. When the pointer stops just short of a button or link, it slides onto it. |
 | Click | Click what is under the pointer |
 | A player's full-screen button | The video continues in the Apple TV player |
 | Hold click | Open a link in a new tab, add to Favorites, play the page's video full screen |
@@ -82,6 +85,10 @@ Using the remote
 
 On the start page, in menus and in the tab overview the remote works as it does everywhere else on
 Apple TV. In the tab overview, Play/Pause closes the highlighted tab.
+
+To type on your phone instead of with the remote, use the QR code next to any text field, or *Type on
+Phone* on the start page or in the menu. The phone and the Apple TV need to be on the same network. The
+code only works while it is on screen, and each one works once.
 
 If "Play Video Full Screen" picks the wrong video (an advert, say), *Menu › All Videos on This Page*
 lists every video the page has loaded.

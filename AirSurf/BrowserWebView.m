@@ -894,6 +894,20 @@ static UIColor *BrowserColorFromCSSString(NSString *string) {
     [self evaluateJavaScript:[NSString stringWithFormat:@"window.__tvbAgent && window.__tvbAgent.pauseAll('%@')", token] completion:nil];
 }
 
+- (void)reloadFrameWithURLString:(NSString *)frameURLString {
+    if (self.runtimeWebView == nil || frameURLString.length == 0) {
+        return;
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@[frameURLString] options:0 error:nil];
+    NSString *argument = data != nil ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+    if (argument.length < 2) {
+        return;
+    }
+    NSString *token = [BrowserWebEnvironment sharedEnvironment].agentToken;
+    // A one-element JSON array is a valid JavaScript literal; [0] takes the string out.
+    [self evaluateJavaScript:[NSString stringWithFormat:@"window.__tvbAgent && window.__tvbAgent.reloadFrame('%@', %@[0])", token, argument] completion:nil];
+}
+
 #pragma mark Agent messages
 
 - (void)handleAgentMessage:(NSDictionary *)message fromMainFrame:(BOOL)fromMainFrame {

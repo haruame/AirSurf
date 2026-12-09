@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// Subtitle files the page's player had (see BrowserSubtitleInjector). They are added to the
 /// stream as subtitle tracks; the one that was on in the page is turned on. Before presenting.
 - (void)addPageSubtitles:(NSArray<NSDictionary *> *)subtitles videoDuration:(NSTimeInterval)duration;
+/// Asked when a stream that was playing is refused part-way: links handed out by film sites
+/// often stop working after a few minutes. Calls back (on any queue) with a fresh address
+/// for the same video, or nil.
+@property (nonatomic, copy, nullable) void (^freshStreamProvider)(void (^completion)(NSURL * _Nullable URL));
 /// Called when the player goes away. `error` is set if the stream never played.
 @property (nonatomic, copy, nullable) void (^completionHandler)(NSTimeInterval position, NSTimeInterval duration, NSError * _Nullable error);
 

@@ -229,6 +229,58 @@ static NSTimeInterval const kPlaylistClusterGap = 5.0;
     [self.host browserShowStatus:@"Start the video in the page first, then choose full screen" symbolName:@"play.rectangle"];
 }
 
+#pragma mark Fresh links
+
+/// How long the page gets to fetch the stream again after its player is reloaded.
+static NSTimeInterval const kFreshStreamTimeout = 20.0;
+
+/// Reloads the frame whose player handed over the stream and waits for it to fetch the
+/// stream again, which gives a link that works for a while longer.
+- (void)fetchFreshStreamInWebView:(BrowserWebView *)webView frameURLString:(NSString *)frameURLString completion:(void (^)(NSURL *))completion {
+    if (webView == nil || frameURLString.length == 0) {
+        completion(nil);
+        return;
+    }
+    NSDate *requested = [NSDate date];
+    NSLog(@"[Video] Asking the page for a fresh link to the stream");
+    [webView reloadFrameWithURLString:frameURLString];
+    [self waitForStreamInWebView:webView frameURLString:frameURLString since:requested completion:completion];
+}
+
+- (void)waitForStreamInWebView:(BrowserWebView *)webView frameURLString:(NSString *)frameURLString since:(NSDate *)since completion:(void (^)(NSURL *))completion {
+    NSMutableArray<BrowserMediaCandidate *> *fresh = [NSMutableArray array];
+    for (BrowserMediaCandidate *candidate in webView.mediaCandidates) {
+        if (candidate.kind == BrowserMediaKindHLS && [candidate.frameURLString isEqualToString:frameURLString] &&
+            [candidate.firstSeen compare:since] == NSOrderedDescending) {
+            [fresh addObject:candidate];
+        }
+    }
+    // The master playlist and its variants arrive within moments of each other; give the
+    // burst a second to complete before choosing from it.
+    BrowserMediaCandidate *best = [self bestCandidateAmong:fresh];
+    if (best != nil && -[best.firstSeen timeIntervalSinceNow] > 1.0) {
+        [webView pauseAllMediaPlayback];
+        completion(best.URL);
+        return;
+    }
+    if (webView == nil || -[since timeIntervalSinceNow] > kFreshStreamTimeout) {
+        NSLog(@"[Video] The page gave no fresh link in time");
+        completion(nil);
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    __weak BrowserWebView *weakWebView = webView;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        BrowserWebView *strongWebView = weakWebView;
+        if (strongSelf == nil || strongWebView == nil) {
+            completion(nil);
+            return;
+        }
+        [strongSelf waitForStreamInWebView:strongWebView frameURLString:frameURLString since:since completion:completion];
+    });
+}
+
 #pragma mark Playback
 
 - (NSString *)originForURLString:(NSString *)URLString {
@@ -369,6 +421,13 @@ static NSTimeInterval const kPlaylistClusterGap = 5.0;
         }
         return [library resumePositionForKey:resumeKey duration:duration];
     };
+    __weak BrowserWebView *weakWebView = webView;
+    NSString *frameURLString = [referrerString copy];
+    if (frameURLString.length > 0) {
+        player.freshStreamProvider = ^(void (^completion)(NSURL *)) {
+            [weakSelf fetchFreshStreamInWebView:weakWebView frameURLString:frameURLString completion:completion];
+        };
+    }
     player.completionHandler = ^(NSTimeInterval position, NSTimeInterval duration, NSError *error) {
         weakSelf.playerPresented = NO;
         if (error != nil) {

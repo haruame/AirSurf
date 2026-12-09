@@ -9,6 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)startPageView:(BrowserStartPageView *)startPageView didSelectEntry:(BrowserLibraryEntry *)entry;
 /// Select was held on a tile.
 - (void)startPageView:(BrowserStartPageView *)startPageView didRequestActionsForEntry:(BrowserLibraryEntry *)entry isFavorite:(BOOL)isFavorite;
+/// The "Type on Phone" tile was chosen.
+- (void)startPageViewDidSelectPhoneLink:(BrowserStartPageView *)startPageView;
 @end
 
 /// What a new tab shows: favourites and recently visited sites as focusable tiles.

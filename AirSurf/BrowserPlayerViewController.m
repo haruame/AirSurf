@@ -22,6 +22,14 @@ static void *kPlayerItemStatusContext = &kPlayerItemStatusContext;
 @property (nonatomic, strong) AVPlayerItem *observedItem;
 @property (nonatomic, strong) NSError *playbackError;
 @property (nonatomic) BOOL didBecomeReady;
+/// The stream played at some point (stays set across reconnects).
+@property (nonatomic) BOOL didPlayOnce;
+@property (nonatomic) NSUInteger reconnectAttempts;
+/// The added subtitles were blamed for a failure and are left out from then on.
+@property (nonatomic) BOOL subtitlesDropped;
+@property (nonatomic) CFTimeInterval lastReconnectTime;
+@property (nonatomic, strong, nullable) AVMediaSelectionGroup *audibleGroup;
+@property (nonatomic, strong, nullable) AVMediaSelectionGroup *legibleGroup;
 @property (nonatomic) BOOL didReportCompletion;
 @property (nonatomic) BOOL didStartPlayback;
 @property (nonatomic) UILabel *noticeLabel;
@@ -206,7 +214,7 @@ static void *kPlayerItemStatusContext = &kPlayerItemStatusContext;
     void (^handler)(NSTimeInterval, NSTimeInterval, NSError *) = self.completionHandler;
     self.completionHandler = nil;
     if (handler != nil) {
-        handler(position, duration, self.didBecomeReady ? nil : self.playbackError);
+        handler(position, duration, self.didPlayOnce ? nil : self.playbackError);
     }
 }
 
@@ -226,7 +234,9 @@ static void *kPlayerItemStatusContext = &kPlayerItemStatusContext;
     AVPlayerItem *item = self.player.currentItem;
     if (item.status == AVPlayerItemStatusReadyToPlay && !self.didBecomeReady) {
         self.didBecomeReady = YES;
+        self.didPlayOnce = YES;
         [self applyTrackPreferencesToItem:item];
+        [self rememberSelectionGroupsOfItem:item];
         NSTimeInterval duration = [self currentDuration];
         NSTimeInterval resumePosition = self.resumePositionProvider != nil ? self.resumePositionProvider(duration) : 0.0;
         if (resumePosition > 1.0 && (duration <= 0.0 || resumePosition < duration - 5.0)) {
@@ -247,31 +257,123 @@ static void *kPlayerItemStatusContext = &kPlayerItemStatusContext;
     });
 }
 
+- (void)logErrorsOfItem:(AVPlayerItem *)item error:(NSError *)error {
+    NSLog(@"[Player] Item failed at %.0f s: %@", [self currentPosition], error);
+    for (AVPlayerItemErrorLogEvent *event in [item.errorLog.events subarrayWithRange:NSMakeRange(MAX(0, (NSInteger)item.errorLog.events.count - 6), MIN(6, item.errorLog.events.count))]) {
+        NSLog(@"[Player] error log: %ld %@ %@ %@", (long)event.errorStatusCode, event.errorDomain, event.errorComment, event.URI.length > 120 ? [event.URI substringToIndex:120] : event.URI);
+    }
+}
+
+- (BOOL)shouldReconnect {
+    if (!self.didPlayOnce || self.view.window == nil) {
+        return NO;
+    }
+    // Three tries in a row; a stream that then plays on for a few minutes gets three again.
+    if (CACurrentMediaTime() - self.lastReconnectTime > 180.0) {
+        self.reconnectAttempts = 0;
+    }
+    return self.reconnectAttempts < 3;
+}
+
+/// Swaps in a new item for the stream and resumes where this one was, keeping the voice-over
+/// and subtitles chosen in the player. With `fresh`, the page is first asked for a new link.
+- (void)restartItemAfterDelay:(NSTimeInterval)delay askingForFreshStream:(BOOL)fresh {
+    AVPlayerItem *failedItem = self.player.currentItem;
+    NSTimeInterval position = [self currentPosition];
+    [self rememberTrackChoicesOfItem:failedItem];
+    [self stopObserving];
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
+    if (position > 1.0) {
+        self.resumePositionProvider = ^NSTimeInterval(NSTimeInterval duration) {
+            return position;
+        };
+    }
+    self.didBecomeReady = NO;
+    __weak typeof(self) weakSelf = self;
+    void (^resume)(NSURL *) = ^(NSURL *URL) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf.didReportCompletion || strongSelf.player.currentItem != failedItem) {
+            return;
+        }
+        if (URL != nil && ![URL isEqual:strongSelf.videoURL]) {
+            NSLog(@"[Player] Continuing with a fresh link from the page");
+            strongSelf.videoURL = URL;
+        }
+        BOOL addSubtitles = !strongSelf.subtitlesDropped && strongSelf.pageSubtitles.count > 0 &&
+            [BrowserSubtitleInjector canInjectIntoURL:strongSelf.videoURL];
+        [strongSelf.player replaceCurrentItemWithPlayerItem:[strongSelf makePlayerItemAddingSubtitles:addSubtitles]];
+        [strongSelf.player play];
+    };
+    void (^provider)(void (^)(NSURL *)) = fresh ? self.freshStreamProvider : nil;
+    if (provider != nil) {
+        provider(^(NSURL *URL) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                resume(URL);
+            });
+        });
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        resume(nil);
+    });
+}
+
+- (void)rememberSelectionGroupsOfItem:(AVPlayerItem *)item {
+    __weak typeof(self) weakSelf = self;
+    [item.asset loadMediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicAudible completionHandler:^(AVMediaSelectionGroup *group, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{ weakSelf.audibleGroup = group; });
+    }];
+    [item.asset loadMediaSelectionGroupForMediaCharacteristic:AVMediaCharacteristicLegible completionHandler:^(AVMediaSelectionGroup *group, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{ weakSelf.legibleGroup = group; });
+    }];
+}
+
+- (void)rememberTrackChoicesOfItem:(AVPlayerItem *)item {
+    AVMediaSelection *selection = item.currentMediaSelection;
+    if (selection == nil) {
+        return;
+    }
+    NSMutableDictionary *preferences = [self.mediaPreferences mutableCopy] ?: [NSMutableDictionary dictionary];
+    AVMediaSelectionOption *audio = self.audibleGroup != nil ? [selection selectedMediaOptionInMediaSelectionGroup:self.audibleGroup] : nil;
+    if (audio != nil) {
+        preferences[@"audio"] = @{@"name": audio.displayName ?: @"", @"lang": audio.extendedLanguageTag ?: @"",
+                                  @"index": @([self.audibleGroup.options indexOfObject:audio]), @"count": @(self.audibleGroup.options.count)};
+    }
+    if (self.legibleGroup != nil) {
+        AVMediaSelectionOption *subtitle = [selection selectedMediaOptionInMediaSelectionGroup:self.legibleGroup];
+        if (subtitle != nil) {
+            preferences[@"subtitle"] = @{@"name": subtitle.displayName ?: @"", @"lang": subtitle.extendedLanguageTag ?: @""};
+        } else {
+            [preferences removeObjectForKey:@"subtitle"];
+        }
+    }
+    self.mediaPreferences = preferences;
+}
+
 - (void)failWithError:(NSError *)error {
     if (self.playbackError != nil) {
         return;
     }
+    [self logErrorsOfItem:self.player.currentItem error:error];
+    if ([self shouldReconnect]) {
+        // A stream that was playing and then broke off: the site's link expired, the server
+        // refused a request for a moment, or the connection dropped. Open it again (with a
+        // fresh link from the page when there is one) and go on from the same place.
+        self.reconnectAttempts += 1;
+        self.lastReconnectTime = CACurrentMediaTime();
+        NSLog(@"[Player] Stream broke off at %.0f s; reconnecting (attempt %lu)", [self currentPosition], (unsigned long)self.reconnectAttempts);
+        [self showNotice:@"Reconnecting…"];
+        // Only the first try reloads the page's player: if the server is refusing this viewer
+        // altogether, every reload makes that last longer.
+        [self restartItemAfterDelay:2.0 * self.reconnectAttempts askingForFreshStream:self.reconnectAttempts == 1];
+        return;
+    }
     if (self.subtitleInjector != nil) {
-        // Whatever went wrong with the added subtitles, the video still comes first: carry on
-        // from the same place without them.
-        NSLog(@"[Subtitles] Stream failed with added subtitles (%@); playing it without them", error);
-#if DEBUG
-        for (AVPlayerItemErrorLogEvent *event in self.player.currentItem.errorLog.events) {
-            NSLog(@"[Subtitles] error log: %ld %@ %@ %@", (long)event.errorStatusCode, event.errorDomain, event.errorComment, event.URI);
-        }
-#endif
-        NSTimeInterval position = [self currentPosition];
-        [self stopObserving];
-        [[NSNotificationCenter defaultCenter] removeObserver:self name:AVPlayerItemFailedToPlayToEndTimeNotification object:nil];
-        if (self.didBecomeReady && position > 1.0) {
-            self.didBecomeReady = NO;
-            NSTimeInterval (^previous)(NSTimeInterval) = self.resumePositionProvider;
-            self.resumePositionProvider = ^NSTimeInterval(NSTimeInterval duration) {
-                return position > 1.0 ? position : (previous != nil ? previous(duration) : 0.0);
-            };
-        }
-        [self.player replaceCurrentItemWithPlayerItem:[self makePlayerItemAddingSubtitles:NO]];
-        [self.player play];
+        // Whatever went wrong with the added subtitles, the video still comes first: try it
+        // without them as a last resort.
+        NSLog(@"[Subtitles] Stream failed with added subtitles; playing it without them");
+        self.subtitlesDropped = YES;
+        [self restartItemAfterDelay:0.0 askingForFreshStream:NO];
         return;
     }
     self.playbackError = error ?: [NSError errorWithDomain:AVFoundationErrorDomain code:AVErrorUnknown userInfo:nil];

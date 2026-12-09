@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="referrer" content="no-referrer">
+<title>AirSurf</title>
+<style>
+  :root {
+    --bg: #0e0f13; --card: #1b1d23; --text: #f2f3f5; --muted: #9a9ca3; --line: #2c2f37;
+    --accent: #2b8cff; --accent-text: #fff; --ok: #34c759; --bad: #ff6b5e;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f2f2f7; --card: #fff; --text: #111; --muted: #6b6d73; --line: #d9d9de; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text);
+    font: 17px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    -webkit-text-size-adjust: 100%; }
+  main { max-width: 560px; margin: 0 auto;
+    padding: max(24px, env(safe-area-inset-top)) 16px max(24px, env(safe-area-inset-bottom)); }
+  .brand { color: var(--muted); font-size: 13px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; }
+  h1 { font-size: 28px; line-height: 1.15; margin: 6px 0 4px; }
+  p.message { color: var(--muted); margin: 0 0 20px; }
+  form { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; }
+  input, textarea { width: 100%; font: inherit; font-size: 19px; color: var(--text); background: transparent;
+    border: 1px solid var(--line); border-radius: 12px; padding: 14px; outline: none; }
+  input:focus, textarea:focus { border-color: var(--accent); }
+  textarea { min-height: 140px; resize: vertical; }
+  .actions { display: flex; flex-direction: column; gap: 10px; margin-top: 14px; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: 12px; padding: 14px; cursor: pointer;
+    background: var(--line); color: var(--text); }
+  button.primary { background: var(--accent); color: var(--accent-text); }
+  button:disabled { opacity: .5; }
+  .status { min-height: 24px; margin-top: 16px; text-align: center; color: var(--muted); }
+  .status.ok { color: var(--ok); } .status.bad { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <div class="brand">AirSurf · Apple TV</div>
+  <h1 id="title"></h1>
+  <p class="message" id="message"></p>
+  <form id="form" autocomplete="off">
+    <div id="field"></div>
+    <div class="actions" id="actions"></div>
+  </form>
+  <div class="status" id="status" role="status"></div>
+</main>
+<script>
+(function () {
+  var state = /*STATE*/null || {};
+  var send = location.pathname.replace(/\/$/, '') + '/send';
+  var title = document.getElementById('title');
+  var message = document.getElementById('message');
+  var fieldHolder = document.getElementById('field');
+  var actionsHolder = document.getElementById('actions');
+  var statusLine = document.getElementById('status');
+  var form = document.getElementById('form');
+
+  title.textContent = state.title || 'Type for your Apple TV';
+  message.textContent = state.message || '';
+  if (!state.message) { message.hidden = true; }
+
+  var input;
+  if (state.multiline) {
+    input = document.createElement('textarea');
+  } else {
+    input = document.createElement('input');
+    input.type = state.secure ? 'password' : (state.inputType || 'text');
+    input.enterKeyHint = state.enterSubmits ? (state.enterKeyHint || 'go') : 'done';
+  }
+  input.placeholder = state.placeholder || '';
+  input.value = state.value || '';
+  input.autocapitalize = 'off';
+  input.spellcheck = false;
+  input.setAttribute('autocorrect', 'off');
+  fieldHolder.appendChild(input);
+
+  var actions = (state.actions && state.actions.length) ? state.actions : ['Send'];
+  var buttons = actions.map(function (label, index) {
+    var button = document.createElement('button');
+    button.type = index === 0 ? 'submit' : 'button';
+    button.className = index === 0 ? 'primary' : '';
+    button.textContent = label;
+    button.addEventListener('click', function (event) {
+      if (index !== 0) { event.preventDefault(); submit(index); }
+    });
+    actionsHolder.appendChild(button);
+    return button;
+  });
+
+  // Enter only sends for an address or a search; on a login form it would submit before the
+  // password is in, so there it just closes the keyboard and the buttons decide.
+  form.addEventListener('submit', function (event) {
+    event.preventDefault();
+    if (state.enterSubmits || event.submitter) { submit(0); } else { input.blur(); }
+  });
+
+  function setStatus(text, kind) {
+    statusLine.textContent = text;
+    statusLine.className = 'status' + (kind ? ' ' + kind : '');
+  }
+
+  function submit(index) {
+    buttons.forEach(function (button) { button.disabled = true; });
+    setStatus('Sending…');
+    fetch(send, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ text: input.value, action: index }) })
+      .then(function (response) {
+        if (!response.ok) { throw new Error(String(response.status)); }
+        input.blur();
+        input.disabled = true;
+        setStatus('Sent to your Apple TV ✓', 'ok');
+      })
+      .catch(function () {
+        buttons.forEach(function (button) { button.disabled = false; });
+        setStatus('The TV isn’t waiting any more. Open the QR code on the TV again and rescan it.', 'bad');
+      });
+  }
+
+  setTimeout(function () { try { input.focus(); } catch (e) {} }, 50);
+})();
+</script>
+</body>
+</html>
