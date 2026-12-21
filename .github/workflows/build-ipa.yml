@@ -1,0 +1,73 @@
+# Put this in your fork at .github/workflows/build-ipa.yml
+# Once a day it checks vlad-chibisov/AirSurf for new commits. If there is a
+# version it hasn't built yet, it builds an unsigned tvOS .ipa on a macOS
+# runner and publishes it as a GitHub Release in your fork (tag = upstream commit).
+# Download it from Releases and install it in atvloadly on the T430s.
+name: Build AirSurf IPA
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 20 * * *"   # 03:17 Vietnam time, daily
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: vlad-chibisov/AirSurf
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Find upstream commit
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          SHA=$(gh api repos/$UPSTREAM/commits/HEAD --jq .sha | cut -c1-7)
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if gh release view "build-$SHA" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Already built $SHA, nothing to do."
+          fi
+
+      - name: Check out upstream source
+        if: steps.up.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+
+      - name: Select newest Xcode
+        if: steps.up.outputs.skip != 'true'
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Build (unsigned)
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project AirSurf.xcodeproj -scheme AirSurf -configuration Release \
+            -sdk appletvos -destination 'generic/platform=tvOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        if: steps.up.outputs.skip != 'true'
+        run: |
+          APP=$(find build/Build/Products -maxdepth 2 -name "*.app" -type d | head -1)
+          mkdir -p Payload && cp -R "$APP" Payload/
+          zip -qry AirSurf.ipa Payload
+
+      - name: Publish release
+        if: steps.up.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ steps.up.outputs.sha }}" AirSurf.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "AirSurf ${{ steps.up.outputs.sha }}" \
+            --notes "Unsigned build of $UPSTREAM@${{ steps.up.outputs.sha }}"
